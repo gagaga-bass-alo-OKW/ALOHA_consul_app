@@ -228,6 +228,12 @@ with tab_new:
         mentor_memo = st.text_area("内部用メモ", value=st.session_state.edit_buffer.get("memo", ""), key=f"input_memo_{final_suffix}", height=70)
 
     with sub3:
+        with st.container(border=True):
+            st.markdown("**📅 次回授業日程**")
+            n1, n2 = st.columns(2)
+            next_date = n1.date_input("次回日付", value=st.session_state.edit_buffer.get("next_date"), key=f"input_next_date_{final_suffix}")
+            next_time = n2.time_input("次回時間", value=st.session_state.edit_buffer.get("next_time"), step=900, key=f"input_next_time_{final_suffix}")
+
         if st.session_state.prev_actions and st.button("📋 前回のアクションをコピー", use_container_width=True):
             st.session_state.actions = [dict(pa) for pa in st.session_state.prev_actions]
             st.rerun()
@@ -279,7 +285,8 @@ with tab_new:
                 with st.spinner("クラウドデータベースに送信・保存処理中..."):
                     ws = get_worksheet()
                     if ws:
-                        full_json = {"scores": st.session_state.dynamic_scores, "actions": st.session_state.actions, "prev_review": st.session_state.prev_actions}
+                        next_lesson = {"date": next_date.strftime('%Y-%m-%d') if next_date else "", "time": next_time.strftime('%H:%M') if next_time else ""}
+                        full_json = {"scores": st.session_state.dynamic_scores, "actions": st.session_state.actions, "prev_review": st.session_state.prev_actions, "next_lesson": next_lesson}
                         new_row = [date_val.strftime('%Y-%m-%d'), m_type, mentor_name, student_name, grade, stream, exam_name, current_issue, json.dumps(full_json, ensure_ascii=False), mentor_memo]
                         if st.session_state.edit_mode:
                             ws.delete_rows(int(st.session_state.edit_index) + 2)
@@ -322,10 +329,13 @@ with tab_search:
                     st.session_state.actions = data_obj.get('actions', [])
                     st.session_state.prev_actions = data_obj.get('prev_review', [])
                     st.session_state.dynamic_scores = data_obj.get('scores', [])
+                    nl = data_obj.get('next_lesson', {})
                     st.session_state.edit_buffer = {
                         "s_name": row['生徒氏名'], "m_name": row['担当メンター'], "issue": row['課題'],
                         "memo": row['講師用メモ'], "exam": row['試験名'], "grade": row['学年'],
-                        "stream": row['文理'], "date": row['日付']
+                        "stream": row['文理'], "date": row['日付'],
+                        "next_date": datetime.date.fromisoformat(nl['date']) if nl.get('date') else None,
+                        "next_time": datetime.time.fromisoformat(nl['time']) if nl.get('time') else None
                     }
                     st.info("データをロードしました。「📝 面談記録入力」タブに移動して編集してください。")
                     st.rerun()
@@ -383,5 +393,11 @@ with tab_preview:
         report += f"   - 分量: {a.get('amount','')}\n"  # ②量の出力追加
         report += f"   - 方法: {a.get('method','')}\n"
         report += f"   - 基準: {a.get('goal','')}\n\n"
-    
+
+    cur_next_date = st.session_state.get(f"input_next_date_{final_suffix}")
+    cur_next_time = st.session_state.get(f"input_next_time_{final_suffix}")
+    next_str = f"{cur_next_date.month}/{cur_next_date.day}({'月火水木金土日'[cur_next_date.weekday()]})" if cur_next_date else "未定"
+    if cur_next_time: next_str += f" {cur_next_time.strftime('%H:%M')}〜"
+    report += f"■次回授業日程\n{next_str}\n"
+
     st.code(report, language="text")
