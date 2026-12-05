@@ -4,9 +4,16 @@ import datetime
 import json
 import gspread
 from google.oauth2.service_account import Credentials
-from reportlab.pdfgen import canvas
 from reportlab.lib.pagesizes import A4
+from reportlab.lib import colors
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.pdfbase.ttfonts import TTFont
+from pathlib import Path
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 from io import BytesIO
+from xml.sax.saxutils import escape
 import streamlit.components.v1 as components
 
 # --- 1. 基本設定 ---
@@ -57,21 +64,63 @@ def load_data():
             except: pass
         return pd.DataFrame(columns=COLUMNS)
 
+FONT_PATH = Path(__file__).parent / "fonts" / "ipaexg.ttf"
+
+@st.cache_resource
+def get_japanese_font():
+    # 同梱フォントをPDFに埋め込む（CIDフォントは閲覧環境によって文字が表示されないため）
+    if FONT_PATH.exists():
+        pdfmetrics.registerFont(TTFont("IPAexGothic", str(FONT_PATH)))
+        return "IPAexGothic"
+    pdfmetrics.registerFont(UnicodeCIDFont("HeiseiKakuGo-W5"))
+    return "HeiseiKakuGo-W5"
+
+def to_pdf_text(text):
+    return escape(str(text)).replace(" ", "&nbsp;").replace("\n", "<br/>")
+
 def create_pdf(df, student_name):
     buffer = BytesIO()
-    p = canvas.Canvas(buffer, pagesize=A4)
-    p.setFont("Helvetica-Bold", 16)
-    p.drawString(100, 800, f"Mentoring Summary: {student_name}")
-    p.setFont("Helvetica", 10)
-    y = 770
-    for i, row in df.iterrows():
-        p.drawString(100, y, f"Date: {row['日付']} | Mentor: {row['担当メンター']}")
-        y -= 15
-        issue_text = str(row['課題']).replace('\n', ' ')
-        p.drawString(120, y, f"Issue: {issue_text[:60]}...")
-        y -= 25
-        if y < 50: p.showPage(); y = 800
-    p.save(); buffer.seek(0)
+    font_name = get_japanese_font()
+    doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=45, leftMargin=45, topMargin=45, bottomMargin=45)
+    title_style = ParagraphStyle("LogTitle", fontName=font_name, fontSize=16, leading=24, wordWrap="CJK")
+    head_style = ParagraphStyle("LogHead", fontName=font_name, fontSize=11, leading=17, wordWrap="CJK")
+    body_style = ParagraphStyle("LogBody", fontName=font_name, fontSize=10, leading=15, leftIndent=15, wordWrap="CJK")
+    story = [Paragraph(to_pdf_text(f"指導記録まとめ: {student_name}"), title_style), Spacer(1, 12)]
+    for _, row in df.iterrows():
+        story.append(Paragraph(to_pdf_text(f"■ {row['日付']}　担当: {row['担当メンター']}"), head_style))
+        story.append(Paragraph(to_pdf_text(f"課題: {row['課題']}"), body_style))
+        story.append(Spacer(1, 10))
+    doc.build(story)
+    buffer.seek(0)
+    return buffer
+
+def create_report_pdf(report):
+    buffer = BytesIO()
+    font_name = get_japanese_font()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        rightMargin=45,
+        leftMargin=45,
+        topMargin=45,
+        bottomMargin=45,
+    )
+    body_style = ParagraphStyle(
+        "JapaneseReport",
+        fontName=font_name,
+        fontSize=10.5,
+        leading=16,
+        textColor=colors.black,
+        wordWrap="CJK",
+    )
+    story = []
+    for line in report.splitlines():
+        if line:
+            story.append(Paragraph(escape(line).replace(" ", "&nbsp;"), body_style))
+        else:
+            story.append(Spacer(1, 8))
+    doc.build(story)
+    buffer.seek(0)
     return buffer
 
 # --- 4. セッション状態の初期化 ---
@@ -182,7 +231,8 @@ with tab_new:
         if st.session_state.prev_actions:
             for i, p in enumerate(st.session_state.prev_actions):
                 with st.container(border=True):
-                    st.markdown(f"**【{p.get('subject','科目不明')}】**")
+                    hidden_note = "　※前回レポート非表示（今回のレポートにも出力されません）" if not p.get('show_in_report', True) else ""
+                    st.markdown(f"**【{p.get('subject','科目不明')}】**{hidden_note}")
                     details = f"方針: {p.get('policy','')} | 対象: {p.get('item','')} | 量: {p.get('amount','')} | 方法: {p.get('method','')} | 基準: {p.get('goal','')}"
                     st.caption(details)
                     col_a, col_b = st.columns([1, 2])
@@ -235,7 +285,12 @@ with tab_new:
             next_time = n2.time_input("次回時間", value=st.session_state.edit_buffer.get("next_time"), step=900, key=f"input_next_time_{final_suffix}")
 
         if st.session_state.prev_actions and st.button("📋 前回のアクションをコピー", use_container_width=True):
-            st.session_state.actions = [dict(pa) for pa in st.session_state.prev_actions]
+            for i in range(max(len(st.session_state.actions), len(st.session_state.prev_actions))):
+                st.session_state.pop(f"ashow_{i}_{final_suffix}", None)
+            st.session_state.actions = [
+                {**dict(pa), 'show_in_report': True}
+                for pa in st.session_state.prev_actions
+            ]
             st.rerun()
             
         new_actions = []
@@ -258,15 +313,25 @@ with tab_new:
                 l2, r2 = st.columns(2)
                 act_method = l2.text_area("③方法", a.get('method',''), key=f"am_{i}_{final_suffix}", height=80)
                 act_goal = r2.text_area("④基準", a.get('goal',''), key=f"ag_{i}_{final_suffix}", height=80)
+                show_in_report = st.checkbox(
+                    "レポートに表示",
+                    value=a.get('show_in_report', True),
+                    key=f"ashow_{i}_{final_suffix}",
+                )
                 
-                if st.button("このアクションを削除", key=f"adel_{i}_{final_suffix}"): 
-                    st.session_state.actions.pop(i)
+                if st.button("このアクションを削除", key=f"adel_{i}_{final_suffix}"):
+                    st.session_state.actions = new_actions + st.session_state.actions[i + 1:]
+                    # インデックス基準のウィジェット状態をクリアし、削除後に値がずれないようにする
+                    for j in range(i, len(st.session_state.actions) + 1):
+                        for k in ["as", "ap", "ad", "apol", "ai", "aa", "am", "ag", "ashow"]:
+                            st.session_state.pop(f"{k}_{j}_{final_suffix}", None)
                     st.rerun()
                 
                 new_actions.append({
                     'subject': act_subject, 'priority': act_priority, 'deadline': act_deadline,
                     'policy': act_policy, 'item': act_item, 'amount': act_amount,
-                    'method': act_method, 'goal': act_goal
+                    'method': act_method, 'goal': act_goal,
+                    'show_in_report': show_in_report,
                 })
         
         if new_actions:
@@ -381,12 +446,17 @@ with tab_preview:
     cur_date = st.session_state.get(f"input_date_{final_suffix}", datetime.date.today())
 
     report = f"【{m_type}報告書】\n実施日: {cur_date}\n担当: {cur_m_name}\n生徒: {cur_s_name}様\n\n"
-    if st.session_state.prev_actions:
+    report_prev_actions = [p for p in st.session_state.prev_actions if p.get('show_in_report', True)]
+    if report_prev_actions:
         report += "■前回宿題の達成状況\n"
-        for p in st.session_state.prev_actions:
+        for p in report_prev_actions:
             report += f"・{p.get('subject', '科目なし')}: 達成度 {p.get('status_num', 0)}%\n  [結果] {p.get('review_comment', '特記なし')}\n"
     report += f"\n■課題認識・指導内容\n{cur_issue}\n\n■ネクストアクション\n"
-    for i, a in enumerate(st.session_state.actions):
+    report_actions = [
+        action for action in st.session_state.actions
+        if action.get('show_in_report', True)
+    ]
+    for i, a in enumerate(report_actions):
         report += f"{i+1}. 【{a.get('subject', '科目なし')}】 ({a.get('deadline', '期限なし')})\n"
         report += f"   - 方針: {a.get('policy','')}\n"
         report += f"   - 対象: {a.get('item','')}\n"  # ①対象の出力追加
@@ -401,3 +471,9 @@ with tab_preview:
     report += f"■次回授業日程\n{next_str}\n"
 
     st.code(report, language="text")
+    st.download_button(
+        "📄 レポートをPDFでダウンロード",
+        create_report_pdf(report),
+        file_name=f"ALOHA_Report_{cur_s_name or '生徒'}_{cur_date:%Y%m%d}.pdf",
+        mime="application/pdf",
+    )
