@@ -144,13 +144,34 @@ def report_to_text(d):
     report += f"■次回授業日程\n{d['next']}\n"
     return report
 
-PDF_BRAND = colors.HexColor("#1F3A5F")   # 見出し・ヘッダーの色
-PDF_LIGHT = colors.HexColor("#EEF2F7")   # ラベル欄の背景
-PDF_LINE = colors.HexColor("#C9D3E0")    # 罫線
+# レポートPDFの基調色（実施日の月で切り替える）。白文字が読める濃さにしている
+MONTH_COLORS = {
+    1: "#A0292E",   # 紅（正月）
+    2: "#8B4A7A",   # 梅
+    3: "#8A6D12",   # 菜の花
+    4: "#B5536F",   # 桜
+    5: "#2F7D4F",   # 新緑
+    6: "#4A5BA8",   # 紫陽花
+    7: "#1F6FA8",   # 夏空
+    8: "#B05E10",   # 向日葵
+    9: "#5B4A9E",   # 桔梗
+    10: "#B4522A",  # 柿
+    11: "#7A5233",  # 栗
+    12: "#2E5E46",  # 柊
+}
 PDF_TEXT = colors.HexColor("#222222")
+
+def tint(hex_color, ratio):
+    """基調色を白に混ぜて薄い色を作る（ratio=基調色の割合）"""
+    c = colors.HexColor(hex_color)
+    return colors.Color(1 - (1 - c.red) * ratio, 1 - (1 - c.green) * ratio, 1 - (1 - c.blue) * ratio)
 
 def create_report_pdf(d):
     """保護者向けの報告書PDF（ヘッダー・表組みのレイアウト）"""
+    base = MONTH_COLORS.get(d.get('month'), "#1F3A5F")
+    PDF_BRAND = colors.HexColor(base)  # 見出し・ヘッダーの色
+    PDF_LIGHT = tint(base, 0.10)       # ラベル欄の背景
+    PDF_LINE = tint(base, 0.30)        # 罫線
     buffer = BytesIO()
     font = get_japanese_font()
     page_w, _ = A4
@@ -654,7 +675,7 @@ with tab_preview:
     if cur_next_time: next_str += f" {cur_next_time.strftime('%H:%M')}〜"
 
     report_data = {
-        "m_type": m_type, "date": str(cur_date), "mentor": cur_m_name, "student": cur_s_name,
+        "m_type": m_type, "date": str(cur_date), "month": cur_date.month, "mentor": cur_m_name, "student": cur_s_name,
         "prev": [
             {"subject": p.get('subject', '科目なし'), "status": p.get('status_num', 0), "comment": p.get('review_comment', '特記なし')}
             for p in st.session_state.prev_actions if p.get('show_in_report', True)
