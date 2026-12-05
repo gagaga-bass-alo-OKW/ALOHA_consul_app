@@ -13,7 +13,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
 from pathlib import Path
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle, KeepTogether, HRFlowable
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle, KeepTogether, HRFlowable, PageBreak
 from io import BytesIO
 from xml.sax.saxutils import escape
 import streamlit.components.v1 as components
@@ -168,6 +168,7 @@ def create_report_pdf(d):
     s_th = style("th", 9.5, color=colors.white)
     s_act = style("act", 10.5, color=PDF_BRAND)
     s_next = style("next", 13, 20, PDF_BRAND, align=1)
+    s_cont = style("cont", 10.5, color=PDF_BRAND, align=2)
 
     def P(text, s=s_body):
         return Paragraph(to_pdf_text(text if str(text).strip() else "－"), s)
@@ -211,7 +212,9 @@ def create_report_pdf(d):
     story += section("課題認識・指導内容")
     story.append(P(d['issue']))
 
-    # ネクストアクション
+    # ネクストアクション（新しいページから始め、前のページの末尾に続きがあることを明記する）
+    if d['actions']:
+        story += [Spacer(1, 18), Paragraph(to_pdf_text("▶ ネクストアクションは次のページに続きます"), s_cont), PageBreak()]
     story += section("ネクストアクション")
     if not d['actions']:
         story.append(P("（今回のアクションはありません）"))
