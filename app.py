@@ -2,6 +2,8 @@ import streamlit as st
 import pandas as pd
 import datetime
 import json
+import uuid
+import hashlib
 import gspread
 from google.oauth2.service_account import Credentials
 from reportlab.lib.pagesizes import A4
@@ -11,7 +13,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfbase.ttfonts import TTFont
 from pathlib import Path
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle, KeepTogether, HRFlowable
 from io import BytesIO
 from xml.sax.saxutils import escape
 import streamlit.components.v1 as components
@@ -64,6 +66,38 @@ def load_data():
             except: pass
         return pd.DataFrame(columns=COLUMNS)
 
+# --- 記録の特定（行番号ではなく記録IDで探す） ---
+def record_key(row):
+    """過去ログの行から、シート上でその記録を探すためのキーを作る"""
+    raw_json = str(row['データJSON'])
+    try:
+        rec_id = json.loads(raw_json).get('id')
+    except Exception:
+        rec_id = None
+    return {"id": rec_id, "name": str(row['生徒氏名']), "json": raw_json}
+
+def find_row_number(ws, key):
+    """シートを読み直して記録の行番号を返す。見つからなければ None"""
+    values = ws.get_all_values()
+    if not values:
+        return None
+    header = values[0]
+    if "生徒氏名" not in header or "データJSON" not in header:
+        return None
+    name_i, json_i = header.index("生徒氏名"), header.index("データJSON")
+    for n, vals in enumerate(values[1:], start=2):
+        raw = vals[json_i] if json_i < len(vals) else ""
+        if key.get("id"):
+            try:
+                if json.loads(raw).get("id") == key["id"]:
+                    return n
+            except Exception:
+                pass
+        elif name_i < len(vals) and vals[name_i] == key["name"] and raw == key["json"]:
+            # IDのない古い記録は、生徒名とデータ内容の一致で特定する
+            return n
+    return None
+
 FONT_PATH = Path(__file__).parent / "fonts" / "ipaexg.ttf"
 
 @st.cache_resource
@@ -94,32 +128,119 @@ def create_pdf(df, student_name):
     buffer.seek(0)
     return buffer
 
-def create_report_pdf(report):
+def report_to_text(d):
+    """LINE用テキストレポート"""
+    report = f"【{d['m_type']}報告書】\n実施日: {d['date']}\n担当: {d['mentor']}\n生徒: {d['student']}様\n\n"
+    if d['prev']:
+        report += "■前回宿題の達成状況\n"
+        for p in d['prev']:
+            report += f"・{p['subject']}: 達成度 {p['status']}%\n  [結果] {p['comment']}\n"
+    report += f"\n■課題認識・指導内容\n{d['issue']}\n\n■ネクストアクション\n"
+    for i, a in enumerate(d['actions']):
+        report += f"{i+1}. 【{a['subject']}】 ({a['deadline']})\n"
+        for label, value in a['fields']:
+            report += f"   - {label}: {value}\n"
+        report += "\n"
+    report += f"■次回授業日程\n{d['next']}\n"
+    return report
+
+PDF_BRAND = colors.HexColor("#1F3A5F")   # 見出し・ヘッダーの色
+PDF_LIGHT = colors.HexColor("#EEF2F7")   # ラベル欄の背景
+PDF_LINE = colors.HexColor("#C9D3E0")    # 罫線
+PDF_TEXT = colors.HexColor("#222222")
+
+def create_report_pdf(d):
+    """保護者向けの報告書PDF（ヘッダー・表組みのレイアウト）"""
     buffer = BytesIO()
-    font_name = get_japanese_font()
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        rightMargin=45,
-        leftMargin=45,
-        topMargin=45,
-        bottomMargin=45,
-    )
-    body_style = ParagraphStyle(
-        "JapaneseReport",
-        fontName=font_name,
-        fontSize=10.5,
-        leading=16,
-        textColor=colors.black,
-        wordWrap="CJK",
-    )
+    font = get_japanese_font()
+    page_w, _ = A4
+    margin = 40
+    width = page_w - margin * 2 - 12  # フレームの内側余白(左右6pt)を除いた幅
+
+    def style(name, size, leading=None, color=PDF_TEXT, align=0):
+        return ParagraphStyle(name, fontName=font, fontSize=size, leading=leading or size * 1.55,
+                              textColor=color, alignment=align, wordWrap="CJK")
+    s_brand = style("brand", 20, 24, colors.white)
+    s_title = style("title", 13, 18, colors.white, align=2)
+    s_label = style("label", 9.5, color=PDF_BRAND)
+    s_body = style("body", 10)
+    s_head = style("head", 12.5, 18, PDF_BRAND)
+    s_th = style("th", 9.5, color=colors.white)
+    s_act = style("act", 10.5, color=PDF_BRAND)
+    s_next = style("next", 13, 20, PDF_BRAND, align=1)
+
+    def P(text, s=s_body):
+        return Paragraph(to_pdf_text(text if str(text).strip() else "－"), s)
+
+    def section(title):
+        return [Spacer(1, 14), Paragraph(to_pdf_text(title), s_head),
+                HRFlowable(width="100%", thickness=1.2, color=PDF_BRAND, spaceBefore=2, spaceAfter=8)]
+
+    grid = [("GRID", (0, 0), (-1, -1), 0.6, PDF_LINE), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 7), ("RIGHTPADDING", (0, 0), (-1, -1), 7)]
+
     story = []
-    for line in report.splitlines():
-        if line:
-            story.append(Paragraph(escape(line).replace(" ", "&nbsp;"), body_style))
-        else:
-            story.append(Spacer(1, 8))
-    doc.build(story)
+    # ヘッダー帯
+    header = Table([[Paragraph("ALOHA", s_brand), Paragraph(to_pdf_text(f"{d['m_type']} 報告書"), s_title)]],
+                   colWidths=[width * 0.5, width * 0.5])
+    header.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), PDF_BRAND), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                                ("TOPPADDING", (0, 0), (-1, -1), 12), ("BOTTOMPADDING", (0, 0), (-1, -1), 12),
+                                ("LEFTPADDING", (0, 0), (-1, -1), 14), ("RIGHTPADDING", (0, 0), (-1, -1), 14)]))
+    story += [header, Spacer(1, 12)]
+
+    # 基本情報
+    lw = 55
+    info = Table([
+        [P("生徒", s_label), P(f"{d['student']} 様"), P("実施日", s_label), P(d['date'])],
+        [P("担当", s_label), P(d['mentor']), P("種別", s_label), P(d['m_type'])],
+    ], colWidths=[lw, width / 2 - lw, lw, width / 2 - lw])
+    info.setStyle(TableStyle(grid + [("BACKGROUND", (0, 0), (0, -1), PDF_LIGHT), ("BACKGROUND", (2, 0), (2, -1), PDF_LIGHT)]))
+    story.append(info)
+
+    # 前回宿題の達成状況
+    if d['prev']:
+        story += section("前回宿題の達成状況")
+        rows = [[P("教科", s_th), P("達成度", s_th), P("結果・コメント", s_th)]]
+        rows += [[P(p['subject']), P(f"{p['status']}%"), P(p['comment'])] for p in d['prev']]
+        t = Table(rows, colWidths=[90, 55, width - 145], repeatRows=1)
+        t.setStyle(TableStyle(grid + [("BACKGROUND", (0, 0), (-1, 0), PDF_BRAND)]))
+        story.append(t)
+
+    # 課題認識・指導内容
+    story += section("課題認識・指導内容")
+    story.append(P(d['issue']))
+
+    # ネクストアクション
+    story += section("ネクストアクション")
+    if not d['actions']:
+        story.append(P("（今回のアクションはありません）"))
+    for i, a in enumerate(d['actions']):
+        rows = [[P(f"{i+1}. {a['subject']}　（期限: {a['deadline']}）", s_act), ""]]
+        rows += [[P(label, s_label), P(value)] for label, value in a['fields']]
+        t = Table(rows, colWidths=[lw, width - lw])
+        t.setStyle(TableStyle(grid + [("SPAN", (0, 0), (-1, 0)), ("BACKGROUND", (0, 0), (-1, 0), PDF_LIGHT),
+                                      ("BACKGROUND", (0, 1), (0, -1), colors.white)]))
+        story += [KeepTogether(t), Spacer(1, 8)]
+
+    # 次回授業日程
+    story += section("次回授業日程")
+    nt = Table([[P(d['next'], s_next)]], colWidths=[width])
+    nt.setStyle(TableStyle([("BOX", (0, 0), (-1, -1), 1.2, PDF_BRAND), ("BACKGROUND", (0, 0), (-1, -1), PDF_LIGHT),
+                            ("TOPPADDING", (0, 0), (-1, -1), 10), ("BOTTOMPADDING", (0, 0), (-1, -1), 10)]))
+    story.append(KeepTogether(nt))
+
+    def footer(canvas, doc):
+        canvas.saveState()
+        canvas.setFont(font, 8)
+        canvas.setFillColor(colors.HexColor("#888888"))
+        canvas.drawString(margin, 22, "ALOHA Mentoring")
+        canvas.drawRightString(page_w - margin, 22, f"{doc.page} ページ")
+        canvas.restoreState()
+
+    doc = SimpleDocTemplate(buffer, pagesize=A4, leftMargin=margin, rightMargin=margin, topMargin=margin, bottomMargin=45,
+                            title=f"{d['m_type']}報告書 {d['student']} {d['date']}")
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
     buffer.seek(0)
     return buffer
 
@@ -129,9 +250,20 @@ if 'prev_actions' not in st.session_state: st.session_state.prev_actions = []
 if 'dynamic_scores' not in st.session_state: st.session_state.dynamic_scores = []
 if 'prev_target_scores' not in st.session_state: st.session_state.prev_target_scores = []  # 前回目標保持用
 if 'edit_mode' not in st.session_state: st.session_state.edit_mode = False
-if 'edit_index' not in st.session_state: st.session_state.edit_index = None
+if 'edit_key' not in st.session_state: st.session_state.edit_key = None  # 編集中の記録（record_key の形式）
 if 'edit_buffer' not in st.session_state: st.session_state.edit_buffer = {}
 if 'reset_trigger' not in st.session_state: st.session_state.reset_trigger = 0
+if 'confirm_delete' not in st.session_state: st.session_state.confirm_delete = None
+if 'confirm_dup' not in st.session_state: st.session_state.confirm_dup = False
+
+# レポートで個別に表示ON/OFFできるアクション項目
+REPORT_FIELDS = [("policy", "方針"), ("item", "対象"), ("amount", "分量"), ("method", "方法"), ("goal", "基準")]
+
+def clear_action_widget_state(i, final_suffix):
+    for k in ["as", "ap", "ad", "apol", "ai", "aa", "am", "ag", "ashow"]:
+        st.session_state.pop(f"{k}_{i}_{final_suffix}", None)
+    for field, _ in REPORT_FIELDS:
+        st.session_state.pop(f"ashf_{field}_{i}_{final_suffix}", None)
 
 def reset_session():
     st.session_state.actions = []
@@ -139,8 +271,9 @@ def reset_session():
     st.session_state.dynamic_scores = []
     st.session_state.prev_target_scores = []
     st.session_state.edit_mode = False
-    st.session_state.edit_index = None
+    st.session_state.edit_key = None
     st.session_state.edit_buffer = {}
+    st.session_state.confirm_dup = False
     st.session_state.reset_trigger += 1
 
 # --- 5. メインUI ---
@@ -161,15 +294,14 @@ tab_new, tab_alert, tab_search, tab_stats, tab_preview = st.tabs([
 
 df_all = load_data()
 
-prefix = f"v_{st.session_state.reset_trigger}_"
-suffix = f"_edit_{st.session_state.edit_index}" if st.session_state.edit_mode else "_new"
-final_suffix = f"{prefix}{suffix}"
+# 入力欄のキー。リセット時と過去記録の読み込み時だけ変わる（保存後に編集モードへ移っても入力は消えない）
+final_suffix = f"v_{st.session_state.reset_trigger}"
 
 # --- タブ1: 面談記録入力 ---
 with tab_new:
     if st.session_state.edit_mode:
-        st.warning("⚠️ 現在【編集モード】です。保存すると既存のデータが更新されます。")
-        if st.button("編集をキャンセルして新規作成に戻る"):
+        st.warning("⚠️ 現在【編集モード】です。保存するとこの記録が上書きされます。")
+        if st.button("新規作成に戻る（入力をクリア）"):
             reset_session(); st.rerun()
 
     with st.container(border=True):
@@ -286,7 +418,7 @@ with tab_new:
 
         if st.session_state.prev_actions and st.button("📋 前回のアクションをコピー", use_container_width=True):
             for i in range(max(len(st.session_state.actions), len(st.session_state.prev_actions))):
-                st.session_state.pop(f"ashow_{i}_{final_suffix}", None)
+                clear_action_widget_state(i, final_suffix)
             st.session_state.actions = [
                 {**dict(pa), 'show_in_report': True}
                 for pa in st.session_state.prev_actions
@@ -318,13 +450,19 @@ with tab_new:
                     value=a.get('show_in_report', True),
                     key=f"ashow_{i}_{final_suffix}",
                 )
-                
+                hidden = a.get('hidden_fields', [])
+                f_cols = st.columns([1.2] + [1] * len(REPORT_FIELDS))
+                f_cols[0].caption("レポートに出す項目")
+                hidden_fields = [
+                    field for col, (field, label) in zip(f_cols[1:], REPORT_FIELDS)
+                    if not col.checkbox(label, value=field not in hidden, key=f"ashf_{field}_{i}_{final_suffix}", disabled=not show_in_report)
+                ]
+
                 if st.button("このアクションを削除", key=f"adel_{i}_{final_suffix}"):
                     st.session_state.actions = new_actions + st.session_state.actions[i + 1:]
                     # インデックス基準のウィジェット状態をクリアし、削除後に値がずれないようにする
                     for j in range(i, len(st.session_state.actions) + 1):
-                        for k in ["as", "ap", "ad", "apol", "ai", "aa", "am", "ag", "ashow"]:
-                            st.session_state.pop(f"{k}_{j}_{final_suffix}", None)
+                        clear_action_widget_state(j, final_suffix)
                     st.rerun()
                 
                 new_actions.append({
@@ -332,6 +470,7 @@ with tab_new:
                     'policy': act_policy, 'item': act_item, 'amount': act_amount,
                     'method': act_method, 'goal': act_goal,
                     'show_in_report': show_in_report,
+                    'hidden_fields': hidden_fields,
                 })
         
         if new_actions:
@@ -343,24 +482,54 @@ with tab_new:
             
         st.divider()
         
+        def save_record():
+            with st.spinner("クラウドデータベースに送信・保存処理中..."):
+                ws = get_worksheet()
+                if not ws:
+                    return
+                editing = st.session_state.edit_mode
+                rec_id = (st.session_state.edit_key or {}).get("id") if editing else None
+                rec_id = rec_id or uuid.uuid4().hex
+                next_lesson = {"date": next_date.strftime('%Y-%m-%d') if next_date else "", "time": next_time.strftime('%H:%M') if next_time else ""}
+                full_json = {"id": rec_id, "scores": st.session_state.dynamic_scores, "actions": st.session_state.actions, "prev_review": st.session_state.prev_actions, "next_lesson": next_lesson}
+                new_row = [date_val.strftime('%Y-%m-%d'), m_type, mentor_name, student_name, grade, stream, exam_name, current_issue, json.dumps(full_json, ensure_ascii=False), mentor_memo]
+                if editing:
+                    row_no = find_row_number(ws, st.session_state.edit_key)
+                    if row_no is None:
+                        st.error("編集元の記録がシート上に見つかりませんでした（他の人が削除・変更した可能性があります）。保存は行っていません。")
+                        return
+                    ws.update(range_name=f"A{row_no}", values=[new_row])
+                    st.toast("🆙 データを上書き保存しました！（入力データは保持されています）")
+                else:
+                    ws.append_row(new_row)
+                    st.toast("💾 保存しました！以降の保存はこの記録の上書きになります")
+                # 保存後はこの記録の編集モードにして、もう一度押しても二重登録にならないようにする
+                st.session_state.edit_mode = True
+                st.session_state.edit_key = {"id": rec_id}
+                st.session_state.confirm_dup = False
+                st.rerun()
+
         save_label = "🆙 データを上書き保存" if st.session_state.edit_mode else "💾 データベースに保存"
         if st.button(save_label, type="primary", use_container_width=True):
             if not student_name: st.error("生徒名を入力してください")
             else:
-                with st.spinner("クラウドデータベースに送信・保存処理中..."):
-                    ws = get_worksheet()
-                    if ws:
-                        next_lesson = {"date": next_date.strftime('%Y-%m-%d') if next_date else "", "time": next_time.strftime('%H:%M') if next_time else ""}
-                        full_json = {"scores": st.session_state.dynamic_scores, "actions": st.session_state.actions, "prev_review": st.session_state.prev_actions, "next_lesson": next_lesson}
-                        new_row = [date_val.strftime('%Y-%m-%d'), m_type, mentor_name, student_name, grade, stream, exam_name, current_issue, json.dumps(full_json, ensure_ascii=False), mentor_memo]
-                        if st.session_state.edit_mode:
-                            ws.delete_rows(int(st.session_state.edit_index) + 2)
-                            ws.insert_rows([new_row], int(st.session_state.edit_index) + 2)
-                            st.toast("🆙 データを上書き保存しました！（入力データは保持されています）")
-                        else:
-                            ws.append_row(new_row)
-                            st.toast("💾 データベースに保存しました！（入力データは保持されています）")
-                        st.rerun()
+                is_dup = (
+                    not st.session_state.edit_mode and not df_all.empty
+                    and ((df_all['生徒氏名'].astype(str) == student_name) & (df_all['日付'] == date_val)).any()
+                )
+                if is_dup:
+                    st.session_state.confirm_dup = True
+                else:
+                    save_record()
+
+        if st.session_state.confirm_dup and not st.session_state.edit_mode:
+            st.warning(f"⚠️ {student_name} さんの {date_val} の記録はすでに保存されています。二重登録になっていないか確認してください。")
+            d1, d2 = st.columns(2)
+            if d1.button("それでも新規保存する", use_container_width=True):
+                save_record()
+            if d2.button("キャンセル", use_container_width=True):
+                st.session_state.confirm_dup = False
+                st.rerun()
 
 # --- タブ2: 未提出アラート ---
 with tab_alert:
@@ -382,15 +551,24 @@ with tab_search:
         target_s = st.selectbox("生徒を選択", ["すべて"] + list(df_all['生徒氏名'].unique()))
         filtered = df_all[df_all['生徒氏名'] == target_s] if target_s != "すべて" else df_all
         
-        for idx, row in filtered[::-1].iterrows():
-            with st.expander(f"{row['日付']} | {row['生徒氏名']} | {row['担当メンター']}"):
+        seen = {}
+        for _, row in filtered[::-1].iterrows():
+            key = record_key(row)
+            # ボタンのキーは行番号ではなく記録そのものから作る（他の人の追加・削除で行がずれても別の記録を操作しないため）
+            base = key["id"] or hashlib.md5((key["name"] + key["json"]).encode("utf-8")).hexdigest()[:12]
+            seen[base] = seen.get(base, 0) + 1
+            idx = f"{base}_{seen[base]}"
+            confirming = st.session_state.confirm_delete == key
+            with st.expander(f"{row['日付']} | {row['生徒氏名']} | {row['担当メンター']}", expanded=confirming):
                 col_txt, col_edit, col_del = st.columns([3, 1, 1])
                 col_txt.write(f"**課題:** {row['課題']}")
-                
+
                 if col_edit.button("📝 編集", key=f"edit_btn_{idx}"):
                     data_obj = json.loads(row['データJSON'])
                     st.session_state.edit_mode = True
-                    st.session_state.edit_index = idx
+                    st.session_state.edit_key = key
+                    st.session_state.confirm_dup = False
+                    st.session_state.reset_trigger += 1  # 入力欄を読み込んだ記録の内容で作り直す
                     st.session_state.actions = data_obj.get('actions', [])
                     st.session_state.prev_actions = data_obj.get('prev_review', [])
                     st.session_state.dynamic_scores = data_obj.get('scores', [])
@@ -406,12 +584,30 @@ with tab_search:
                     st.rerun()
                 
                 if col_del.button("🗑️ 削除", key=f"del_btn_{idx}"):
-                    with st.spinner("スプレッドシートから該当行を削除中..."):
-                        ws = get_worksheet()
-                        if ws:
-                            ws.delete_rows(int(idx) + 2)
-                            st.success("削除しました")
-                            st.rerun()
+                    st.session_state.confirm_delete = key
+                    st.rerun()
+
+                if confirming:
+                    st.error(f"{row['日付']} の {row['生徒氏名']} さんの記録を削除します。元に戻せません。よろしいですか？")
+                    y_col, n_col = st.columns(2)
+                    if y_col.button("削除する", key=f"del_yes_{idx}", type="primary", use_container_width=True):
+                        with st.spinner("スプレッドシートから該当行を削除中..."):
+                            ws = get_worksheet()
+                            if ws:
+                                row_no = find_row_number(ws, key)
+                                if row_no is None:
+                                    st.error("この記録がシート上に見つかりませんでした（すでに削除・変更された可能性があります）。削除は行っていません。")
+                                else:
+                                    ws.delete_rows(row_no)
+                                    st.session_state.confirm_delete = None
+                                    ek = st.session_state.edit_key or {}
+                                    if ek == key or (ek.get("id") and ek.get("id") == key["id"]):
+                                        reset_session()  # 編集中の記録を消した場合は新規作成に戻す
+                                    st.toast("🗑️ 削除しました")
+                                    st.rerun()
+                    if n_col.button("キャンセル", key=f"del_no_{idx}", use_container_width=True):
+                        st.session_state.confirm_delete = None
+                        st.rerun()
         
         if target_s != "すべて" and not filtered.empty:
             pdf = create_pdf(filtered, target_s)
@@ -445,35 +641,32 @@ with tab_preview:
     cur_issue = st.session_state.get(f"input_issue_{final_suffix}", "")
     cur_date = st.session_state.get(f"input_date_{final_suffix}", datetime.date.today())
 
-    report = f"【{m_type}報告書】\n実施日: {cur_date}\n担当: {cur_m_name}\n生徒: {cur_s_name}様\n\n"
-    report_prev_actions = [p for p in st.session_state.prev_actions if p.get('show_in_report', True)]
-    if report_prev_actions:
-        report += "■前回宿題の達成状況\n"
-        for p in report_prev_actions:
-            report += f"・{p.get('subject', '科目なし')}: 達成度 {p.get('status_num', 0)}%\n  [結果] {p.get('review_comment', '特記なし')}\n"
-    report += f"\n■課題認識・指導内容\n{cur_issue}\n\n■ネクストアクション\n"
-    report_actions = [
-        action for action in st.session_state.actions
-        if action.get('show_in_report', True)
-    ]
-    for i, a in enumerate(report_actions):
-        report += f"{i+1}. 【{a.get('subject', '科目なし')}】 ({a.get('deadline', '期限なし')})\n"
-        report += f"   - 方針: {a.get('policy','')}\n"
-        report += f"   - 対象: {a.get('item','')}\n"  # ①対象の出力追加
-        report += f"   - 分量: {a.get('amount','')}\n"  # ②量の出力追加
-        report += f"   - 方法: {a.get('method','')}\n"
-        report += f"   - 基準: {a.get('goal','')}\n\n"
-
     cur_next_date = st.session_state.get(f"input_next_date_{final_suffix}")
     cur_next_time = st.session_state.get(f"input_next_time_{final_suffix}")
     next_str = f"{cur_next_date.month}/{cur_next_date.day}({'月火水木金土日'[cur_next_date.weekday()]})" if cur_next_date else "未定"
     if cur_next_time: next_str += f" {cur_next_time.strftime('%H:%M')}〜"
-    report += f"■次回授業日程\n{next_str}\n"
 
-    st.code(report, language="text")
+    report_data = {
+        "m_type": m_type, "date": str(cur_date), "mentor": cur_m_name, "student": cur_s_name,
+        "prev": [
+            {"subject": p.get('subject', '科目なし'), "status": p.get('status_num', 0), "comment": p.get('review_comment', '特記なし')}
+            for p in st.session_state.prev_actions if p.get('show_in_report', True)
+        ],
+        "issue": cur_issue,
+        "actions": [
+            {
+                "subject": a.get('subject', '科目なし'), "deadline": a.get('deadline', '期限なし'),
+                "fields": [(label, a.get(field, '')) for field, label in REPORT_FIELDS if field not in a.get('hidden_fields', [])],
+            }
+            for a in st.session_state.actions if a.get('show_in_report', True)
+        ],
+        "next": next_str,
+    }
+
+    st.code(report_to_text(report_data), language="text")
     st.download_button(
         "📄 レポートをPDFでダウンロード",
-        create_report_pdf(report),
+        create_report_pdf(report_data),
         file_name=f"ALOHA_Report_{cur_s_name or '生徒'}_{cur_date:%Y%m%d}.pdf",
         mime="application/pdf",
     )
