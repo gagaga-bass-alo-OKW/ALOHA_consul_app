@@ -497,6 +497,10 @@ with tab_new:
                 full_json = {"id": rec_id, "scores": st.session_state.dynamic_scores, "actions": st.session_state.actions, "prev_review": st.session_state.prev_actions, "next_lesson": next_lesson}
                 new_row = [date_val.strftime('%Y-%m-%d'), m_type, mentor_name, student_name, grade, stream, exam_name, current_issue, json.dumps(full_json, ensure_ascii=False), mentor_memo]
                 if editing:
+                    if not isinstance(st.session_state.edit_key, dict):
+                        # アプリ更新前から開いていた画面など、編集中の記録が分からない場合は保存しない
+                        st.error("編集中の記録を特定できませんでした。保存は行っていません。お手数ですが「🔍 過去ログ・PDF」から記録を開き直してください（入力内容は画面に残っています）。")
+                        return
                     row_no = find_row_number(ws, st.session_state.edit_key)
                     if row_no is None:
                         st.error("編集元の記録がシート上に見つかりませんでした（他の人が削除・変更した可能性があります）。保存は行っていません。")
