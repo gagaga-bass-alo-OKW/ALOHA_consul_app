@@ -20,6 +20,7 @@ import streamlit.components.v1 as components
 
 # --- 1. 基本設定 ---
 st.set_page_config(page_title="ALOHA Mentoring Base Pro", layout="wide")
+INACTIVE_DAYS = 30  # この日数以上、記録も次回予定もない生徒は未提出アラートに出さない（退塾・休止扱い）
 COLUMNS = ["日付", "種別", "担当メンター", "生徒氏名", "学年", "文理", "試験名", "課題", "データJSON", "講師用メモ"]
 
 # --- 2. ブラウザ離脱防止アラート ---
@@ -340,7 +341,8 @@ with tab_new:
                 st.error("生徒氏名を入力してから検索してください")
             else:
                 with st.spinner(f"{student_name} 氏名の過去データを照合中..."):
-                    res = df_all[df_all['生徒氏名'] == student_name]
+                    # 実施日順に並べ、いちばん新しい記録を「前回」とする（同じ日付ならシート上で後の記録）
+                    res = df_all[df_all['生徒氏名'].astype(str) == student_name].sort_values('日付', kind='stable')
                     if not res.empty:
                         last_row = res.iloc[-1]
                         last_json = json.loads(last_row['データJSON'])
@@ -565,12 +567,36 @@ with tab_alert:
     if not df_all.empty:
         df_kt = df_all[df_all['種別'] == "家庭教師"]
         if not df_kt.empty:
-            latest = df_kt.groupby('生徒氏名')['日付'].max().reset_index()
-            missing = latest[latest['日付'] < (datetime.date.today() - datetime.timedelta(days=7))]
-            if not missing.empty:
-                missing['経過日数'] = (datetime.date.today() - missing['日付']).apply(lambda x: x.days)
-                st.table(missing.sort_values('経過日数', ascending=False))
+            today = datetime.date.today()
+            overdue, inactive = [], []
+            # 生徒ごとに実施日がいちばん新しい記録を見る
+            for name, g in df_kt.sort_values('日付', kind='stable').groupby('生徒氏名', sort=False):
+                last = g.iloc[-1]
+                try:
+                    nd = json.loads(last['データJSON']).get('next_lesson', {}).get('date')
+                    next_date = datetime.date.fromisoformat(nd) if nd else None
+                except Exception:
+                    next_date = None
+                # 最後の記録日・次回授業日のうち遅いほうから INACTIVE_DAYS 以上たったら退塾・休止とみなす
+                last_activity = max(last['日付'], next_date) if next_date else last['日付']
+                if (today - last_activity).days >= INACTIVE_DAYS:
+                    inactive.append({"生徒氏名": name, "最終記録日": last['日付'], "担当メンター": last['担当メンター']})
+                    continue
+                # 次回授業日があればその日を過ぎたら、なければ最終記録から7日で未提出とする
+                due = next_date if next_date else last['日付'] + datetime.timedelta(days=7)
+                if today > due:
+                    overdue.append({
+                        "生徒氏名": name, "担当メンター": last['担当メンター'], "最終記録日": last['日付'],
+                        "予定授業日": next_date if next_date else "未入力（最終記録+7日で判定）",
+                        "超過日数": (today - due).days,
+                    })
+            if overdue:
+                st.table(pd.DataFrame(overdue).sort_values('超過日数', ascending=False).reset_index(drop=True))
             else: st.success("滞りなし")
+            st.caption(f"※次回授業日を過ぎても報告がない生徒を表示しています（次回授業日が未入力の場合は最終記録から7日）。{INACTIVE_DAYS}日以上記録も予定もない生徒は退塾・休止とみなして表示しません。")
+            if inactive:
+                with st.expander(f"非表示の生徒（{INACTIVE_DAYS}日以上動きなし）: {len(inactive)}人"):
+                    st.table(pd.DataFrame(inactive).sort_values('最終記録日', ascending=False).reset_index(drop=True))
 
 # --- タブ3: 過去ログ・PDF ---
 with tab_search:
