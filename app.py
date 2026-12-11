@@ -136,6 +136,13 @@ def report_to_text(d):
         report += "■前回宿題の達成状況\n"
         for p in d['prev']:
             report += f"・{p['subject']}: 達成度 {p['status']}%\n  [結果] {p['comment']}\n"
+    if d['scores']:
+        report += f"\n■試験結果・目標点数{'（' + d['exam'] + '）' if d['exam'] else ''}\n"
+        for s in d['scores']:
+            if s['score']:
+                report += f"・{s['subject']}: {s['score']}点 / 目標 {s['target']}点 ({s['score'] - s['target']:+})\n"
+            else:
+                report += f"・{s['subject']}: 目標 {s['target']}点\n"
     report += f"\n■課題認識・指導内容\n{d['issue']}\n\n■ネクストアクション\n"
     for i, a in enumerate(d['actions']):
         report += f"{i+1}. 【{a['subject']}】 ({a['deadline']})\n"
@@ -230,6 +237,19 @@ def create_report_pdf(d):
         t.setStyle(TableStyle(grid + [("BACKGROUND", (0, 0), (-1, 0), PDF_BRAND)]))
         story.append(t)
 
+    # 試験結果・目標点数（点数が0のものは未受験として目標だけ出す）
+    if d['scores']:
+        story += section(f"試験結果・目標点数{'（' + d['exam'] + '）' if d['exam'] else ''}")
+        rows = [[P("教科", s_th), P("点数", s_th), P("目標", s_th), P("目標との差", s_th)]]
+        for s in d['scores']:
+            taken = bool(s['score'])
+            rows.append([P(s['subject']), P(f"{s['score']}点" if taken else "－"), P(f"{s['target']}点"),
+                         P(f"{s['score'] - s['target']:+}" if taken else "－")])
+        cw = (width - 150) / 3
+        t = Table(rows, colWidths=[150, cw, cw, cw], repeatRows=1)
+        t.setStyle(TableStyle(grid + [("BACKGROUND", (0, 0), (-1, 0), PDF_BRAND)]))
+        story.append(KeepTogether(t))
+
     # 課題認識・指導内容
     story += section("課題認識・指導内容")
     story.append(P(d['issue']))
@@ -290,6 +310,10 @@ def clear_action_widget_state(i, final_suffix):
     for field, _ in REPORT_FIELDS:
         st.session_state.pop(f"ashf_{field}_{i}_{final_suffix}", None)
 
+def clear_score_widget_state(i, final_suffix):
+    for k in ["s_n", "s_s", "s_t", "s_sh"]:
+        st.session_state.pop(f"{k}_{i}_{final_suffix}", None)
+
 def reset_session():
     st.session_state.actions = []
     st.session_state.prev_actions = []
@@ -348,19 +372,20 @@ with tab_new:
                         last_json = json.loads(last_row['データJSON'])
                         st.session_state.prev_actions = last_json.get('actions', [])
                         
+                        # 目標点数のある過去の記録をすべて集める（新しい順）。再現時にどれを使うか選べるようにする
                         found_scores = []
                         for _, row in res[::-1].iterrows():
                             try:
                                 js = json.loads(row['データJSON'])
-                                if js.get('scores'): 
-                                    found_scores = js.get('scores')
-                                    break
+                                if js.get('scores'):
+                                    found_scores.append({"date": str(row['日付']), "exam": str(row['試験名'] or ""), "scores": js['scores']})
                             except: pass
-                        
+
                         st.session_state.prev_target_scores = found_scores
-                        
+                        st.session_state.pop(f"target_pick_{final_suffix}", None)  # 別の生徒の選択が残らないようにする
+
                         if found_scores:
-                            st.success(f"{last_row['日付']}のデータを取得（過去の目標点数データも発見しました）。")
+                            st.success(f"{last_row['日付']}のデータを取得（過去の目標点数データも{len(found_scores)}件発見しました）。")
                         else:
                             st.success(f"{last_row['日付']}のデータを取得（過去に目標点数の登録はありません）。")
                     else: 
@@ -401,11 +426,26 @@ with tab_new:
     with sub2:
         exam_name = st.text_input("試験名", value=st.session_state.edit_buffer.get("exam", ""), placeholder="例: 中間テスト", key=f"input_exam_{final_suffix}")
         
-        if st.session_state.prev_target_scores:
-            if st.button("🎯 前回の目標点数を再現する", use_container_width=True, type="secondary"):
+        candidates = st.session_state.prev_target_scores
+        # 古い形式（目標点数のリストそのもの）が残っている場合も扱えるようにする
+        if candidates and "scores" not in candidates[0]:
+            candidates = [{"date": "前回", "exam": "", "scores": candidates}]
+        if candidates:
+            def target_label(i):
+                c = candidates[i]
+                subjects = "・".join(s.get("subject", "") for s in c["scores"] if s.get("subject"))
+                return f"{c['date']}　{c['exam'] or '試験名なし'}（{subjects}）"
+            t1, t2 = st.columns([3, 1])
+            pick = t1.selectbox("再現する目標点数", range(len(candidates)), format_func=target_label, key=f"target_pick_{final_suffix}")
+            t2.markdown("<div style='margin-top:28px;'></div>", unsafe_allow_html=True)
+            if t2.button("🎯 この目標点数を再現する", use_container_width=True, type="secondary"):
+                chosen = candidates[pick]["scores"]
+                for i in range(max(len(st.session_state.dynamic_scores), len(chosen))):
+                    clear_score_widget_state(i, final_suffix)
                 st.session_state.dynamic_scores = [
-                    {"subject": s.get("subject", ""), "score": 0, "target": int(s.get("target", 0))}
-                    for s in st.session_state.prev_target_scores
+                    {"subject": s.get("subject", ""), "score": 0, "target": int(s.get("target", 0)),
+                     "show_in_report": s.get("show_in_report", True)}
+                    for s in chosen
                 ]
                 st.rerun()
         else:
@@ -413,16 +453,21 @@ with tab_new:
 
         new_scores = []
         for i, item in enumerate(st.session_state.dynamic_scores):
-            r = st.columns([2, 1, 1, 1, 0.5])
+            r = st.columns([2, 1, 1, 1, 1, 0.5])
             sub_val = r[0].text_input("科目", value=item.get('subject',''), key=f"s_n_{i}_{final_suffix}")
             sc_val = r[1].number_input("点", value=int(item.get('score',0)), key=f"s_s_{i}_{final_suffix}")
             tg_val = r[2].number_input("目標", value=int(item.get('target',0)), key=f"s_t_{i}_{final_suffix}")
             r[3].markdown(f"<div style='margin-top:25px;'>{sc_val-tg_val:+}</div>", unsafe_allow_html=True)
-            
-            if r[4].button("🗑️", key=f"s_d_{i}_{final_suffix}"):
-                st.session_state.dynamic_scores.pop(i)
+            r[4].markdown("<div style='margin-top:28px;'></div>", unsafe_allow_html=True)
+            sh_val = r[4].checkbox("レポートに表示", value=item.get('show_in_report', True), key=f"s_sh_{i}_{final_suffix}")
+
+            if r[5].button("🗑️", key=f"s_d_{i}_{final_suffix}"):
+                st.session_state.dynamic_scores = new_scores + st.session_state.dynamic_scores[i + 1:]
+                # インデックス基準のウィジェット状態をクリアし、削除後に値がずれないようにする
+                for j in range(i, len(st.session_state.dynamic_scores) + 1):
+                    clear_score_widget_state(j, final_suffix)
                 st.rerun()
-            new_scores.append({"subject": sub_val, "score": sc_val, "target": tg_val})
+            new_scores.append({"subject": sub_val, "score": sc_val, "target": tg_val, "show_in_report": sh_val})
         
         if new_scores:
             st.session_state.dynamic_scores = new_scores
@@ -705,6 +750,11 @@ with tab_preview:
         "prev": [
             {"subject": p.get('subject', '科目なし'), "status": p.get('status_num', 0), "comment": p.get('review_comment', '特記なし')}
             for p in st.session_state.prev_actions if p.get('show_in_report', True)
+        ],
+        "exam": st.session_state.get(f"input_exam_{final_suffix}", ""),
+        "scores": [
+            {"subject": s.get('subject') or '科目なし', "score": s.get('score', 0), "target": s.get('target', 0)}
+            for s in st.session_state.dynamic_scores if s.get('show_in_report', True)
         ],
         "issue": cur_issue,
         "actions": [
